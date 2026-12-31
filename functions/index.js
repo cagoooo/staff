@@ -10,6 +10,8 @@ const { initializeApp } = require("firebase-admin/app");
 const { getFirestore } = require("firebase-admin/firestore");
 const { getAuth } = require("firebase-admin/auth");
 const { Client } = require("@line/bot-sdk");
+const crypto = require("crypto");
+const { createAuthGuard } = require("./auth-guard");
 
 // Initialize Firebase
 initializeApp();
@@ -17,6 +19,9 @@ const db = getFirestore();
 
 // App ID (same as frontend)
 const APP_ID = "default-app-id";
+
+// HTTP 函式的身分驗證（成員／管理員）
+const guard = createAuthGuard({ auth: getAuth(), db, appId: APP_ID });
 
 // Lazy-loaded LINE Client
 let lineClient = null;
@@ -5685,11 +5690,8 @@ exports.sendLineNotify = onRequest(
         secrets: ["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"]
     },
     async (req, res) => {
-        // 需要認證
-        const authHeader = req.headers.authorization;
-        if (!authHeader || !authHeader.startsWith("Bearer ")) {
-            return res.status(401).send("Unauthorized");
-        }
+        // 只有管理員可以呼叫
+        if (!await guard.requireAdmin(req, res)) return;
 
         const { lineUserId, message } = req.body;
 
@@ -5721,11 +5723,9 @@ exports.deleteAuthUser = onRequest(
         region: "asia-east1"
     },
     async (req, res) => {
-        // 需要認證 - 只有管理員可以呼叫
-        const authHeader = req.headers.authorization;
-        if (!authHeader || !authHeader.startsWith("Bearer ")) {
-            return res.status(401).json({ success: false, error: "Unauthorized" });
-        }
+        // 只有管理員可以呼叫
+        const caller = await guard.requireAdmin(req, res);
+        if (!caller) return;
 
         const { email, uid } = req.body;
 
@@ -5754,9 +5754,22 @@ exports.deleteAuthUser = onRequest(
                 });
             }
 
+            if (userRecord.uid === caller.uid) {
+                return res.status(400).json({ success: false, error: "不能刪除自己的帳號" });
+            }
+
+            // 登入帳號由多個系統共用，只能刪除本系統名單內的人
+            const usersRef = db.collection(`artifacts/${APP_ID}/public/data/users`);
+            const inRoster = (await usersRef.doc(userRecord.uid).get()).exists
+                || (userRecord.email
+                    && !(await usersRef.where("email", "==", userRecord.email).limit(1).get()).empty);
+            if (!inRoster) {
+                return res.status(403).json({ success: false, error: "這個帳號不在本系統名單內" });
+            }
+
             // 刪除 Firebase Auth 帳號
             await auth.deleteUser(userRecord.uid);
-            console.log(`[Admin] Deleted auth user: ${userRecord.uid} (${email || uid})`);
+            console.log(`[Admin] ${caller.uid} deleted auth user: ${userRecord.uid}`);
 
             res.status(200).json({
                 success: true,
@@ -5885,10 +5898,18 @@ exports.notifySyncStatus = onRequest(
             return res.status(405).json({ error: 'Method not allowed' });
         }
 
+        const caller = await guard.requireMember(req, res);
+        if (!caller) return;
+
         const { userId, enabled } = req.body;
 
         if (!userId) {
             return res.status(400).json({ error: 'Missing userId' });
+        }
+
+        // 只能通知自己，管理員除外
+        if (userId !== caller.uid && !caller.isAdmin) {
+            return res.status(403).json({ error: '只能變更自己的通知' });
         }
 
         try {
@@ -6300,6 +6321,8 @@ exports.triggerDailySummary = onRequest(
         secrets: ["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"]
     },
     async (req, res) => {
+        if (!await guard.requireAdmin(req, res)) return;
+
         console.log('[Daily Summary] Manual trigger started...');
 
         const client = getLineClient();
@@ -6787,6 +6810,8 @@ exports.triggerWeeklySummary = onRequest(
         secrets: ["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"]
     },
     async (req, res) => {
+        if (!await guard.requireAdmin(req, res)) return;
+
         console.log('[Weekly Summary] Manual trigger started...');
 
         const client = getLineClient();
@@ -6959,9 +6984,34 @@ X-WR-TIMEZONE:Asia/Taipei`;
     return `${header}\n${eventStrings}\n${footer}`;
 }
 
+// 訂閱鑰匙存放處：Firestore 規則沒有開放這個集合，只有後端讀寫得到
+const ICAL_TOKENS = "staff_ical_tokens";
+
+/**
+ * 取得（或重新產生）使用者的行事曆訂閱鑰匙
+ * @param {string} userId - 使用者 ID
+ * @param {boolean} reset - 是否換一把新的，舊連結會立刻失效
+ */
+async function getOrCreateICalToken(userId, reset) {
+    const ref = db.collection(ICAL_TOKENS).doc(userId);
+    return db.runTransaction(async (tx) => {
+        const current = (await tx.get(ref)).data()?.token;
+        if (current && !reset) return current;
+        const token = crypto.randomBytes(32).toString("base64url");
+        tx.set(ref, { token, updatedAt: new Date().toISOString() });
+        return token;
+    });
+}
+
+function isSameToken(a, b) {
+    const hash = (value) => crypto.createHash("sha256").update(value).digest();
+    return crypto.timingSafeEqual(hash(a), hash(b));
+}
+
 /**
  * iCal 訂閱端點
- * GET /ical?userId=xxx - 取得使用者相關行程的 iCal 訂閱
+ * GET  ?userId=xxx&token=xxx - 行事曆軟體讀取訂閱內容（鑰匙要相符）
+ * POST（帶登入憑證）- 本人領取訂閱鑰匙；body.reset 為 true 時換新
  */
 exports.getICalFeed = onRequest(
     {
@@ -6971,23 +7021,36 @@ exports.getICalFeed = onRequest(
     async (req, res) => {
         console.log('[iCal Feed] Request received');
 
-        const { userId, token } = req.query;
+        if (req.method === 'POST') {
+            try {
+                const caller = await guard.requireMember(req, res);
+                if (!caller) return;
+                const token = await getOrCreateICalToken(caller.uid, req.body?.reset === true);
+                res.set('Cache-Control', 'no-store');
+                return res.status(200).json({ success: true, userId: caller.uid, token });
+            } catch (err) {
+                console.error('[iCal Feed] Token error:', err);
+                return res.status(500).json({ success: false, error: '暫時無法取得訂閱連結' });
+            }
+        }
 
-        if (!userId) {
-            return res.status(400).json({
-                error: 'Missing userId parameter',
-                usage: '/getICalFeed?userId=YOUR_USER_ID'
-            });
+        const { userId, token = '' } = req.query;
+
+        if (typeof userId !== 'string' || !/^[\w-]+$/.test(userId) || typeof token !== 'string') {
+            return res.status(400).json({ error: '訂閱連結不完整' });
         }
 
         try {
-            // 驗證使用者存在
-            const userDoc = await db.doc(`artifacts/${APP_ID}/public/data/users/${userId}`).get();
-            if (!userDoc.exists) {
-                return res.status(404).json({ error: 'User not found' });
-            }
-
+            // 鑰匙不符、查無此人、已停用都回同一句話，不透露是哪一種
+            const [userDoc, tokenDoc] = await Promise.all([
+                db.doc(`artifacts/${APP_ID}/public/data/users/${userId}`).get(),
+                db.collection(ICAL_TOKENS).doc(userId).get()
+            ]);
             const userData = userDoc.data();
+            const savedToken = tokenDoc.data()?.token;
+            if (!savedToken || !isSameToken(token, savedToken) || !userData || userData.disabled === true) {
+                return res.status(403).json({ error: '訂閱連結已失效，請登入系統重新取得' });
+            }
 
             // 取得所有行程 (未來 3 個月)
             const now = new Date();
@@ -7015,7 +7078,7 @@ exports.getICalFeed = onRequest(
                 }
             });
 
-            console.log(`[iCal Feed] Found ${userEvents.length} events for user ${userData.name || userId}`);
+            console.log(`[iCal Feed] Found ${userEvents.length} events for user ${userId}`);
 
             // 產生 iCal 內容
             const icalContent = generateICalFile(userEvents);
@@ -7023,7 +7086,7 @@ exports.getICalFeed = onRequest(
             // 設定 Content-Type 為 text/calendar
             res.set('Content-Type', 'text/calendar; charset=utf-8');
             res.set('Content-Disposition', 'inline; filename="smes-calendar.ics"');
-            res.set('Cache-Control', 'public, max-age=300'); // 快取 5 分鐘
+            res.set('Cache-Control', 'private, max-age=300'); // 快取 5 分鐘，不讓共用快取留存
 
             return res.status(200).send(icalContent);
 
@@ -7417,6 +7480,8 @@ exports.triggerLineApiReport = onRequest(
         secrets: ["LINE_CHANNEL_ACCESS_TOKEN", "LINE_CHANNEL_SECRET"]
     },
     async (req, res) => {
+        if (!await guard.requireAdmin(req, res)) return;
+
         console.log('[LINE Stats] Manual trigger started...');
 
         try {
@@ -7671,45 +7736,7 @@ exports.sendLineBindInvite = onRequest(
 
         try {
             // 驗證管理員身份
-            const authHeader = req.headers.authorization;
-            if (!authHeader || !authHeader.startsWith('Bearer ')) {
-                return res.status(401).json({ error: 'Unauthorized' });
-            }
-
-            const idToken = authHeader.split('Bearer ')[1];
-            let decodedToken;
-            try {
-                decodedToken = await getAuth().verifyIdToken(idToken);
-            } catch (authErr) {
-                console.error('[sendLineBindInvite] Token verification failed:', authErr);
-                return res.status(401).json({ error: 'Invalid token' });
-            }
-
-            // 查詢呼叫者是否為管理員
-            const callerEmail = decodedToken.email;
-            console.log(`[sendLineBindInvite] Caller: ${callerEmail}`);
-
-            const usersRef = db.collection(`artifacts/${APP_ID}/public/data/users`);
-            const callerSnapshot = await usersRef.where('email', '==', callerEmail).limit(1).get();
-
-            let isAdmin = false;
-            if (!callerSnapshot.empty) {
-                const callerData = callerSnapshot.docs[0].data();
-                isAdmin = callerData.role === 'admin';
-            }
-
-            // 也檢查 username 綁定的帳號
-            if (!isAdmin) {
-                const callerByUsername = await usersRef.where('username', '==', callerEmail).limit(1).get();
-                if (!callerByUsername.empty) {
-                    const callerData = callerByUsername.docs[0].data();
-                    isAdmin = callerData.role === 'admin';
-                }
-            }
-
-            if (!isAdmin) {
-                return res.status(403).json({ error: 'Admin access required' });
-            }
+            if (!await guard.requireAdmin(req, res)) return;
 
             const client = getLineClient();
 

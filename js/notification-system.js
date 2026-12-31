@@ -1,5 +1,6 @@
 // Enhanced Notification System Module
 import { globalEvents, getAppCurrentUser } from './firestore.js';
+import { auth } from './firebase-config.js';
 
 let notificationPermission = 'default';
 let reminderCheckInterval = null;
@@ -263,9 +264,17 @@ export async function toggleLineSync(enabled) {
     // 發送 LINE 同步狀態通知給使用者 (currentUser already declared at top of function)
     if (currentUser?.lineUserId && currentUser?.lineNotifyEnabled) {
         try {
+            const idToken = await auth.currentUser?.getIdToken();
+            if (!idToken) {
+                console.warn('[Notifications] Not signed in, skip LINE sync status notification');
+                return;
+            }
             const response = await fetch('https://asia-east1-smes-e1dc3.cloudfunctions.net/notifySyncStatus', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${idToken}`
+                },
                 body: JSON.stringify({
                     userId: currentUser.id,
                     enabled: enabled

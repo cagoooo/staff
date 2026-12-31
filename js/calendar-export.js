@@ -1,6 +1,9 @@
 // Calendar Export Module - iCal / Google Calendar
 import { globalEvents, getAppCurrentUser } from './firestore.js';
 import { showAlert } from '../components/modal.js';
+import { auth } from './firebase-config.js';
+
+const ICAL_FEED_URL = 'https://asia-east1-smes-e1dc3.cloudfunctions.net/getICalFeed';
 
 // Generate iCal format string
 function generateICalEvent(event) {
@@ -197,8 +200,25 @@ function showExportMenu() {
     document.body.appendChild(menu);
 }
 
+// 向後端領取自己的訂閱連結；reset 為 true 時換新，舊連結立刻失效
+async function fetchSubscriptionUrl(reset) {
+    const idToken = await auth.currentUser?.getIdToken();
+    if (!idToken) throw new Error('請先用學校 Google 帳號登入');
+    const response = await fetch(ICAL_FEED_URL, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${idToken}`
+        },
+        body: JSON.stringify({ reset })
+    });
+    const result = await response.json();
+    if (!result.success) throw new Error(result.error || '請稍後再試');
+    return `${ICAL_FEED_URL}?${new URLSearchParams({ userId: result.userId, token: result.token })}`;
+}
+
 // Show subscription options
-function showSubscriptionOptions() {
+async function showSubscriptionOptions(reset = false) {
     const currentUser = getAppCurrentUser();
     if (!currentUser) {
         showAlert('請先登入');
@@ -208,9 +228,14 @@ function showSubscriptionOptions() {
     const menu = document.getElementById('export-menu');
     if (!menu) return;
 
-    // Cloud Function URL
-    const baseUrl = 'https://asia-east1-smes-e1dc3.cloudfunctions.net/getICalFeed';
-    const subscriptionUrl = `${baseUrl}?userId=${currentUser.id}`;
+    let subscriptionUrl;
+    try {
+        subscriptionUrl = await fetchSubscriptionUrl(reset);
+    } catch (err) {
+        console.error('[Calendar] Failed to get subscription url:', err);
+        showAlert('無法取得訂閱連結：' + err.message);
+        return;
+    }
 
     menu.innerHTML = `
         <h3 style="font-family: 'VT323', monospace; font-size: 24px; margin-bottom: 16px;">📲 訂閱行事曆</h3>
@@ -229,13 +254,17 @@ function showSubscriptionOptions() {
                 class="pixel-btn" style="width: 100%; background: #4285f4;">
                 📅 加入 Google Calendar
             </button>
+            <button onclick="showSubscriptionOptions(true);" 
+                class="pixel-btn pixel-btn-secondary" style="width: 100%;">
+                🔄 換新連結（舊連結會失效）
+            </button>
             <button onclick="showExportMenu();" 
                 class="pixel-btn pixel-btn-secondary" style="width: 100%;">
                 ← 返回
             </button>
         </div>
         <p style="font-size: 12px; color: #999; margin-top: 12px;">
-            💡 提示：訂閱會自動同步更新，無需手動匯入
+            💡 提示：訂閱會自動同步更新，無需手動匯入。這條連結是您專用的，請不要轉傳給別人
         </p>
     `;
 }
